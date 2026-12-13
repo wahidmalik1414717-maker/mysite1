@@ -1,0 +1,165 @@
+const express = require('express');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const fs = require('fs');
+const path = require('path');
+
+const ADMIN_EMAIL = 'admin@example.com';
+const ADMIN_PASSWORD = 'ChangeThisPassword123';
+const JWT_SECRET = 'put-a-long-random-secret-here';
+const DB_FILE = path.join(__dirname, 'db.json');
+
+const app = express();
+app.use(express.json());
+app.use(express.static(path.join(__dirname, 'public')));
+
+function loadDb() {
+  if (!fs.existsSync(DB_FILE)) {
+    const db = {
+      users: [{
+        id: 1, name: 'Admin', email: ADMIN_EMAIL,
+        password: bcrypt.hashSync(ADMIN_PASSWORD, 10),
+        role: 'admin', balance: 0
+      }],
+      prices: { uk_account: 5000, ai_course: 10000 },
+      payments: [],
+      nextUserId: 2,
+      nextPaymentId: 1
+    };
+    fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+  }
+  return JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+}
+function saveDb(db) {
+  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+}
+
+function auth(req, res, next) {
+  const token = (req.headers.authorization || '').replace('Bearer ', '');
+  try {
+    req.user = jwt.verify(token, JWT_SECRET);
+    next();
+  } catch (e) {
+    res.status(401).json({ error: 'Please log in first' });
+  }
+}
+function adminOnly(req, res, next) {
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Admin only' });
+  }
+  next();
+}
+
+app.post('/api/signup', (req, res) => {
+  const { name, email, password } = req.body;
+  if (!name || !email || !password || password.length < 6) {
+    return res.status(400).json({ error: 'Fill in all fields. Password must be at least 6 characters' });
+  }
+  const db = loadDb();
+  if (db.users.find(u => u.email === email.toLowerCase())) {
+    return res.status(400).json({ error: 'This email is already registered' });
+  }
+  const user = {
+    id: db.nextUserId++, name, email: email.toLowerCase(),
+    password: bcrypt.hashSync(password, 10),
+    role: 'user', balance: 0
+  };
+  db.users.push(user);
+  saveDb(db);
+  const token = jwt.sign({ id: user.id, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
+  res.json({ token });
+});
+
+app.post('/api/login', (req, res) => {
+  const { email, password } = req.body;
+  const db = loadDb();
+  const user = db.users.find(u => u.email === (email || '').toLowerCase());
+  if (!user || !bcrypt.compareSync(password || '', user.password)) {
+    return res.status(400).json({ error: 'Wrong email or password' });
+  }
+  const token = jwt.sign({ id: user.id, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
+  res.json({ token });
+});
+
+app.get('/api/me', auth, (req, res) => {
+  const db = loadDb();
+  const user = db.users.find(u => u.id === req.user.id);
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  res.json({ name: user.name, email: user.email, role: user.role, balance: user.balance });
+});
+
+app.get('/api/prices', (req, res) => {
+  res.json(loadDb().prices);
+});
+
+app.post('/api/deposit', auth, (req, res) => {
+  const { method, senderNumber, transactionId, amount } = req.body;
+  if (!['jazzcash', 'easypaisa'].includes(method) || !transactionId || !senderNumber || !(Number(amount) > 0)) {
+    return res.status(400).json({ error: 'Please fill in all details correctly' });
+  }
+  const db = loadDb();
+  db.payments.push({
+    id: db.nextPaymentId++, userId: req.user.id, method,
+    senderNumber, transactionId, amount: Number(amount),
+    status: 'pending', createdAt: new Date().toISOString()
+  });
+  saveDb(db);
+  res.json({ ok: true });
+});
+
+app.get('/api/my-payments', auth, (req, res) => {
+  const db = loadDb();
+  res.json(db.payments.filter(p => p.userId === req.user.id));
+});
+
+app.get('/api/admin/payments', auth, adminOnly, (req, res) => {
+  const db = loadDb();
+  res.json(db.payments.map(p => {
+    const u = db.users.find(x => x.id === p.userId);
+    return { ...p, userName: u ? u.name : '', userEmail: u ? u.email : '' };
+  }));
+});
+
+app.post('/api/admin/payments/:id/approve', auth, adminOnly, (req, res) => {
+  const db = loadDb();
+  const payment = db.payments.find(p => p.id === Number(req.params.id));
+  if (!payment || payment.status !== 'pending') {
+    return res.status(400).json({ error: 'This payment is already processed' });
+  }
+  const credit = Number(req.body.creditAmount);
+  if (!(credit >= 0)) return res.status(400).json({ error: 'Enter a valid amount' });
+  const user = db.users.find(u => u.id === payment.userId);
+  user.balance += credit;
+  payment.status = 'approved';
+  payment.credited = credit;
+  saveDb(db);
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/payments/:id/reject', auth, adminOnly, (req, res) => {
+  const db = loadDb();
+  const payment = db.payments.find(p => p.id === Number(req.params.id));
+  if (!payment || payment.status !== 'pending') {
+    return res.status(400).json({ error: 'This payment is already processed' });
+  }
+  payment.status = 'rejected';
+  saveDb(db);
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/prices', auth, adminOnly, (req, res) => {
+  const db = loadDb();
+  const { uk_account, ai_course } = req.body;
+  if (Number(uk_account) >= 0) db.prices.uk_account = Number(uk_account);
+  if (Number(ai_course) >= 0) db.prices.ai_course = Number(ai_course);
+  saveDb(db);
+  res.json(db.prices);
+});
+
+app.get('/api/admin/users', auth, adminOnly, (req, res) => {
+  const db = loadDb();
+  res.json(db.users.map(u => ({ id: u.id, name: u.name, email: u.email, role: u.role, balance: u.balance })));
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log('Website running on port ' + PORT));
